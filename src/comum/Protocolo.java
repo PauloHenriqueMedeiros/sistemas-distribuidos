@@ -18,7 +18,7 @@ public final class Protocolo {
 
     private Protocolo() { }
 
-    public static final String VERSAO = "2.9.1";
+    public static final String VERSAO = "2.11.0";
     public static final int TAMANHO_MAXIMO = 8192;
 
     // Regex do Dicionario de Campos

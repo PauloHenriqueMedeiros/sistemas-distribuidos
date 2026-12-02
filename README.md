@@ -1,12 +1,13 @@
-# Reserva de Salas — EP-2 (Sistemas Distribuídos · UTFPR-PG)
+# Reserva de Salas — EP-3 (Sistemas Distribuídos · UTFPR-PG)
 
-Cliente e servidor em Java puro (sem bibliotecas externas), com interface gráfica Swing, seguindo o **protocolo v2.9.1** da turma
+Cliente e servidor em Java puro (sem bibliotecas externas), com interface gráfica Swing, seguindo o **protocolo v2.11.0** da turma
 (https://pedrosalvatori.github.io/protocolo-reserva-salas/): TCP + JSON em linha única terminado por `\n`,
 UTF-8, requisições de até 8192 bytes (respostas sem limite), uma thread por cliente.
 
 O servidor implementa **as 21 operações do protocolo**: autenticação, próprio cadastro, administrador, salas e reservas.
-No testador da turma (`node scripts/testar-servidor.mjs IP PORTA`), **101 de 102 testes passam e nenhum falha**: o que
-sobra ("hoje, numa aula que já começou") o próprio testador só roda depois das 08:30.
+Desde a v2.9.1 o servidor aceita a troca de sala e de dia no `update_reservation` (v2.10.0) e o `read_room` sem
+`room_id` (v2.11.0); a v2.9.2 foi só correção de texto do contrato. Rode o testador da turma
+(`node scripts/testar-servidor.mjs IP PORTA`) para conferir o servidor contra o contrato.
 
 ## Estrutura
 
@@ -36,9 +37,14 @@ Ao iniciar, o servidor cria o **admin inicial** da regra 3.15: email `admin@admi
 ## Interface
 
 **Servidor:** só tem o campo de porta, **Iniciar servidor** e **Encerrar servidor**. O servidor é intermediário:
-não há consultas nem cadastros por ele. A janela mostra os IPs da máquina (para o colega digitar no cliente) e o log
-de tudo o que chega, sai e é decidido, com cores: recebido em azul, resposta de sucesso em verde, resposta de erro em
-vermelho e o motivo de cada decisão em roxo.
+não há consultas nem cadastros por ele. A janela mostra os IPs da máquina (para o colega digitar no cliente), a tabela
+**Usuarios logados** e o log de tudo o que chega, sai e é decidido, com cores: recebido em azul, resposta de sucesso
+em verde, resposta de erro em vermelho e o motivo de cada decisão em roxo.
+
+A tabela **Usuarios logados** (EP-3, item h) lista as sessões ativas: usuário, e-mail, perfil, hora do login, último uso,
+tempo que falta para a sessão vencer (30 min sem uso) e a coluna **Conexão**. Ela se atualiza na hora em login, logout,
+remoção de conta e vencimento. Pelo protocolo, quem fecha o cliente sem fazer logout continua logado até o token
+vencer; nesse caso a linha continua na tabela, com a conexão **fechada**.
 
 **Cliente:** tela de conexão (IP e porta), depois um menu lateral que muda conforme o login:
 
@@ -46,9 +52,9 @@ vermelho e o motivo de cada decisão em roxo.
 |---|---|---|
 | Entrar / Criar conta | só sem login | `login` / `register` |
 | Meu cadastro | logado | `read_user`; alterar (`update_user`); apagar a conta (`delete_user`, pede a senha) |
-| Salas | logado | `list_rooms` com filtro opcional de data, horário e capacidade mínima; **Ver agenda do dia** (`read_room` com `date`) |
-| Reservar sala | logado | `create_reservation`; início e fim escolhidos na tabela de aulas da UTFPR |
-| Minhas reservas | logado | `list_reservations` (scope mine) |
+| Salas | logado | `list_rooms` com filtro opcional de data, horário e capacidade mínima; **Ver agenda do dia** (`read_room` com `room_id` e `date`); **Agenda de todas as salas** (`read_room` só com `date`, v2.11) |
+| Reservar sala | logado | `create_reservation`; início e fim escolhidos na tabela de aulas da UTFPR; **Verificar disponibilidade** (`check_availability`) |
+| Minhas reservas | logado | `list_reservations` (scope mine); **Consultar por número** e **Detalhes** (`read_reservation`); **Alterar** sala, dia, horário, assunto e participantes (`update_reservation`, v2.10); **Liberar sala** (encurta o fim); **Cancelar reserva** (`delete_reservation`) |
 | Usuarios | admin | `admin_list_users`; Ver detalhes (`admin_read_user`), Alterar (`admin_update_user`), Remover (`admin_delete_user`) |
 | Gerenciar salas | admin | salas com horários e status (`list_rooms`) e, para a sala selecionada, quem reservou e quando (`list_reservations` scope all); Agenda do dia (`read_room` com `date`); Nova sala (`create_room`, com a grade de horários), Alterar (`read_room` + `update_room`), Remover (`delete_room`) |
 | Sair da conta | logado | `logout` |
@@ -102,7 +108,10 @@ Tudo fica **em memória**, no objeto `BancoDados` do servidor. Nada é gravado e
 | `reservasPorId` | `LinkedHashMap` | reservation_id → `Reserva{roomId, email do dono, date, start, end, topic, participants, createdAt}` |
 
 Todo acesso passa por `synchronized (banco)`. Assim, verificar conflito e gravar a reserva acontecem na mesma seção
-crítica (regra 5.1): duas reservas simultâneas no mesmo horário → uma 201 e uma 409.
+crítica (regra 5.1): duas reservas simultâneas no mesmo horário → uma 201 e uma 409. A troca de sala do
+`update_reservation` (regra 5.6) também roda dentro desse lock único, que cobre a sala de origem e a de destino de uma
+vez: o horário antigo é liberado e o novo é gravado na mesma seção crítica, e duas trocas em sentidos opostos não
+travam uma na outra.
 
 ## Horários das salas (protocolo v2.8)
 
@@ -135,3 +144,7 @@ Uma reserva começa no início de uma aula e termina no fim de outra, e ocupa to
 | 2.9 | Ordem de validação obrigatória (seção 4 do contrato); data inexistente → 400; passado = data + hora de início; consultas aceitam datas passadas | servidor |
 | 2.9.1 | Respostas sem limite de tamanho (o cliente lê até o `\n`) | cliente |
 | 2.9.1 | `update_reservation` com `room_id` ou `date` → 400; `email` com até 100 caracteres; filtro opcional não preenchido é omitido | servidor e cliente |
+| 2.9.2 | Correção de texto: a regra 2.9 (campos desconhecidos são ignorados) vale só para campos que o protocolo não define | nenhuma mudança no código |
+| 2.10.0 | `update_reservation` aceita `room_id` e `date` (opcionais; ausentes ou `""` = não alterar); a sala de destino é validada como numa criação, com 404 antes do 403 de dono; lock das duas salas; a própria reserva fica fora da checagem de conflito; `end_time` resultante no passado → 400; o mesmo usuário pode ter reservas simultâneas em salas diferentes | servidor e cliente |
+| 2.11.0 | `read_room` sem `room_id` → 200 com `count` + `rooms` (todas as salas, na ordem do `list_rooms`, nunca 404); com `date`, cada sala traz a sua `agenda`; `room_id` enviado fora do formato continua 400 | servidor e cliente |
+| EP-3 | Tabela de usuários logados no servidor; consulta, alteração, liberação e cancelamento de reservas, e verificação de disponibilidade no cliente; aulas de hoje que já começaram não aparecem como livres na agenda (regra 9.15) | servidor e cliente |

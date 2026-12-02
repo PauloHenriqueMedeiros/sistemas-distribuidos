@@ -19,7 +19,9 @@ import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
+import java.time.LocalDate;
 import java.time.LocalTime;
+import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -794,6 +796,9 @@ public final class ClienteGUI {
             abrir("reservar");
         });
 
+        JButton agendaTodas = Visual.botao("Agenda de todas as salas", "secundario");
+        agendaTodas.addActionListener(e -> verAgendaDeTodas(data.getText().trim()));
+
         JPanel corpo = new JPanel(new BorderLayout(0, 12));
         corpo.setOpaque(false);
         JPanel barraFiltros = new JPanel(new BorderLayout());
@@ -801,7 +806,7 @@ public final class ClienteGUI {
         barraFiltros.add(filtros, BorderLayout.WEST);
         corpo.add(barraFiltros, BorderLayout.NORTH);
         corpo.add(Visual.rolagem(tabelaSalas), BorderLayout.CENTER);
-        corpo.add(linhaBotoes(agenda, reservar), BorderLayout.SOUTH);
+        corpo.add(linhaBotoes(agenda, agendaTodas, reservar), BorderLayout.SOUTH);
         return pagina("Salas", "Clique em Buscar. Com data, inicio e fim, mostra se cada sala esta livre nesse horario.", null, corpo);
     }
 
@@ -825,6 +830,27 @@ public final class ClienteGUI {
             horariosSala.setText(slots == null ? " " : "Funciona: " + Aulas.resumo(slots));
         });
         JButton reservar = Visual.botao("Reservar", "primario");
+        JButton verificar = Visual.botao("Verificar disponibilidade", "secundario");
+
+        verificar.addActionListener(ev -> {
+            Object escolhida = comboSalas.getSelectedItem();
+            String sala = escolhida == null ? "" : String.valueOf(escolhida).split(" ")[0];
+            conferir("room_id", sala, Protocolo.ID, false);
+            conferir("date", data.getText().trim(), Protocolo.DATA, false);
+            Map<String, Object> m = req("check_availability");
+            m.put("room_id", sala);
+            m.put("date", data.getText().trim());
+            m.put("start_time", hora(ini));
+            m.put("end_time", hora(fim));
+            enviar(m, r -> {
+                if (!sucesso(r)) return;
+                boolean livre = "true".equals(Rede.texto(r, "available"));
+                JOptionPane.showMessageDialog(janela, "Sala " + sala + ", " + data.getText().trim() + ", "
+                        + hora(ini) + " - " + hora(fim) + ":\n" + (livre ? "LIVRE para reservar."
+                        : "NAO esta livre (ocupada, indisponivel ou fora do funcionamento da sala)."),
+                        "Disponibilidade", JOptionPane.INFORMATION_MESSAGE);
+            });
+        });
 
         reservar.addActionListener(ev -> {
             Object escolhida = comboSalas.getSelectedItem();
@@ -874,7 +900,7 @@ public final class ClienteGUI {
         col.add(Box.createVerticalStrut(10));
         col.add(esquerda(limitar(form, 420)));
         col.add(Box.createVerticalStrut(16));
-        col.add(esquerda(botaoFormulario(reservar)));
+        col.add(esquerda(botoes(FlowLayout.LEFT, 8, verificar, reservar)));
         cartao.add(col, BorderLayout.CENTER);
         JPanel corpo = coluna();
         corpo.add(esquerda(cartao));
@@ -886,6 +912,7 @@ public final class ClienteGUI {
 
     private JComponent telaMinhas() {
         JTable t = Visual.tabela(modeloMinhas);
+        t.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         larguras(t, 50, 220, 110, 120, 110, 260);
         JButton atualizar = Visual.botao("Atualizar", "secundario");
         Runnable carregar = () -> {
@@ -901,8 +928,195 @@ public final class ClienteGUI {
             });
         };
         atualizar.addActionListener(e -> carregar.run());
-        return pagina("Minhas reservas", "Clique em Atualizar para buscar suas reservas (list_reservations, scope mine).",
-                linhaBotoes(atualizar), Visual.rolagem(t));
+
+        JButton porNumero = Visual.botao("Consultar por numero", "secundario");
+        JButton detalhes = Visual.botao("Detalhes", "secundario");
+        JButton alterar = Visual.botao("Alterar", "secundario");
+        JButton liberar = Visual.botao("Liberar sala", "secundario");
+        JButton cancelar = Visual.botao("Cancelar reserva", "perigo");
+
+        porNumero.addActionListener(e -> {
+            JTextField numero = Visual.campo(10);
+            JPanel p = Visual.formulario(new Object[][] {{"Numero", numero, "Numero (reservation_id) de uma reserva sua"}});
+            if (!dialogo("Consultar reserva", p, "Consultar")) return;
+            mostrarReserva(numero.getText().trim());
+        });
+        detalhes.addActionListener(e -> {
+            String id = selecionado(t, 0);
+            if (id != null) mostrarReserva(id);
+        });
+        alterar.addActionListener(e -> {
+            String id = selecionado(t, 0);
+            if (id != null) alterarReserva(id, carregar);
+        });
+        liberar.addActionListener(e -> {
+            String id = selecionado(t, 0);
+            if (id != null) liberarSala(id, String.valueOf(t.getModel().getValueAt(t.convertRowIndexToModel(t.getSelectedRow()), 3)), carregar);
+        });
+        cancelar.addActionListener(e -> {
+            String id = selecionado(t, 0);
+            if (id == null) return;
+            int l = t.convertRowIndexToModel(t.getSelectedRow());
+            if (!confirmar("Cancelar a reserva " + id + " (" + modeloMinhas.getValueAt(l, 2) + ", "
+                    + modeloMinhas.getValueAt(l, 3) + ")?", "Sim, cancelar a reserva", "Voltar")) return;
+            Map<String, Object> m = req("delete_reservation");
+            m.put("reservation_id", id);
+            conferir("reservation_id", id, Protocolo.ID, false);
+            enviar(m, r -> {
+                if (sucesso(r)) carregar.run();
+            });
+        });
+
+        JPanel corpo = new JPanel(new BorderLayout(0, 12));
+        corpo.setOpaque(false);
+        corpo.add(Visual.rolagem(t), BorderLayout.CENTER);
+        corpo.add(linhaBotoes(porNumero, detalhes, alterar, liberar, cancelar), BorderLayout.SOUTH);
+        return pagina("Minhas reservas", "Clique em Atualizar (list_reservations, scope mine). Selecione uma reserva para ver, alterar, liberar ou cancelar.",
+                linhaBotoes(atualizar), corpo);
+    }
+
+    /** read_reservation: mostra os dados de uma reserva pelo numero. */
+    private void mostrarReserva(String id) {
+        conferir("reservation_id", id, Protocolo.ID, false);
+        Map<String, Object> m = req("read_reservation");
+        m.put("reservation_id", id);
+        enviar(m, r -> {
+            if (!sucesso(r)) return;
+            String[][] linhas = {
+                {"Reserva", Rede.texto(r, "reservation_id")},
+                {"Sala", Rede.texto(r, "room_id") + " - " + Rede.texto(r, "name")},
+                {"Usuario", Rede.texto(r, "user")},
+                {"Data", Rede.texto(r, "date")},
+                {"Horario", Rede.texto(r, "start_time") + " - " + Rede.texto(r, "end_time")},
+                {"Assunto", Rede.texto(r, "topic")},
+                {"Participantes", Rede.texto(r, "participants")},
+                {"Criada em", Rede.texto(r, "created_at")},
+            };
+            JPanel p = new JPanel(new GridLayout(linhas.length, 2, 16, 8));
+            for (String[] l : linhas) {
+                p.add(Visual.subtitulo(l[0]));
+                p.add(Visual.rotulo(l[1] == null ? "" : l[1]));
+            }
+            JOptionPane.showMessageDialog(janela, p, "Reserva " + id, JOptionPane.PLAIN_MESSAGE);
+        });
+    }
+
+    /**
+     * update_reservation com sala, dia, horario, assunto e participantes (v2.10, regra 9.10). Le a reserva e a lista
+     * de salas, abre o formulario ja preenchido e manda so o que mudou: "" = nao alterar. As chaves room_id e date so
+     * vao quando mudam, para o cliente continuar valendo em servidores que ainda sao da v2.9.x.
+     */
+    private void alterarReserva(String id, Runnable recarregar) {
+        Map<String, Object> ler = req("read_reservation");
+        ler.put("reservation_id", id);
+        enviar(ler, atual -> {
+            if (!sucesso(atual)) return;
+            carregar(req("list_rooms"), salasR -> {
+                if (!sucesso(salasR)) return;
+                String salaAtual = nulo(Rede.texto(atual, "room_id"));
+                String dataAtual = nulo(Rede.texto(atual, "date"));
+                String iniAtual = nulo(Rede.texto(atual, "start_time"));
+                String fimAtual = nulo(Rede.texto(atual, "end_time"));
+                String assuntoAtual = nulo(Rede.texto(atual, "topic"));
+                String partAtual = nulo(Rede.texto(atual, "participants"));
+
+                JComboBox<String> salas = new JComboBox<>();
+                salas.setFont(Visual.FONTE);
+                List<String> idsSalas = new ArrayList<>();
+                for (Map<?, ?> sala : itens(salasR, "rooms")) {
+                    String sid = String.valueOf(sala.get("room_id"));
+                    idsSalas.add(sid);
+                    salas.addItem(sid + " - " + sala.get("name") + " (" + sala.get("capacity") + " lugares"
+                            + ("inactive".equals(sala.get("room_status")) ? ", indisponivel" : "") + ")");
+                    if (sid.equals(salaAtual)) salas.setSelectedIndex(idsSalas.size() - 1);
+                }
+                JTextField data = Visual.campo(12);
+                data.setText(dataAtual);
+                JComboBox<String> ini = comboHoras(true, false);
+                JComboBox<String> fim = comboHoras(false, false);
+                selecionarHora(ini, iniAtual);
+                selecionarHora(fim, fimAtual);
+                JTextField assunto = Visual.campo(24);
+                assunto.setText(assuntoAtual);
+                JTextField part = Visual.campo(6);
+                part.setText(partAtual);
+
+                JPanel form = Visual.formulario(new Object[][] {
+                    {"Sala", salas, "Trocar de sala: o horario antigo e liberado"},
+                    {"Data", data, "AAAA-MM-DD; trocar o dia mantem a sala"},
+                    {"Inicio", ini, "Inicio de uma aula da UTFPR"},
+                    {"Fim", fim, "Fim de uma aula"},
+                    {"Assunto", assunto, "Sem acentos"},
+                    {"Participantes", part, "Ate a capacidade da sala"},
+                });
+                if (!dialogo("Alterar reserva " + id, form, "Salvar", 520)) return;
+
+                String novaSala = salas.getSelectedIndex() < 0 ? salaAtual : idsSalas.get(salas.getSelectedIndex());
+                String novaData = data.getText().trim();
+                String novoIni = hora(ini);
+                String novoFim = hora(fim);
+                Map<String, Object> m = req("update_reservation");
+                m.put("reservation_id", id);
+                if (!novaSala.equals(salaAtual)) m.put("room_id", novaSala);
+                if (!novaData.equals(dataAtual)) {
+                    conferir("date", novaData, Protocolo.DATA, false);
+                    m.put("date", novaData);
+                }
+                m.put("start_time", novoIni.equals(iniAtual) ? "" : novoIni);
+                m.put("end_time", novoFim.equals(fimAtual) ? "" : novoFim);
+                m.put("topic", assunto.getText().equals(assuntoAtual) ? "" : assunto.getText());
+                m.put("participants", part.getText().trim().equals(partAtual) ? "" : part.getText().trim());
+                conferir("topic", (String) m.get("topic"), Protocolo.ASSUNTO, true);
+                conferir("participants", (String) m.get("participants"), Protocolo.CAPACIDADE, true);
+                if (!m.containsKey("room_id") && !m.containsKey("date") && "".equals(m.get("start_time"))
+                        && "".equals(m.get("end_time")) && "".equals(m.get("topic")) && "".equals(m.get("participants"))) {
+                    eventoRede("AVISO", "Nada foi alterado: o servidor deve responder 400 'Nenhum dado para atualizar'. Enviando mesmo assim.");
+                }
+                enviar(m, r -> {
+                    if (sucesso(r)) recarregar.run();
+                });
+            });
+        });
+    }
+
+    /**
+     * "Ou UC libera a sala" (EP-3, item e): encurta a reserva ate o fim de uma aula, e o resto do horario fica livre
+     * na hora. E um update_reservation so com end_time. Para liberar tudo, e o cancelamento.
+     */
+    private void liberarSala(String id, String horarioAtual, Runnable recarregar) {
+        JComboBox<String> fim = comboHoras(false, false);
+        String fimAtual = horarioAtual.contains(" - ") ? horarioAtual.substring(horarioAtual.indexOf(" - ") + 3).trim() : "";
+        int pos = 0;
+        for (int i = 0; i < fim.getItemCount(); i++) {
+            if (fim.getItemAt(i).startsWith(fimAtual)) pos = i;
+        }
+        fim.setSelectedIndex(Math.max(0, pos - 1));
+        JPanel form = Visual.formulario(new Object[][] {{"Liberar a partir de", fim,
+            "A reserva passa a terminar nesta aula; o resto do horario fica livre"}});
+        if (!dialogo("Liberar sala (reserva " + id + ")", form, "Liberar", 520)) return;
+        Map<String, Object> m = req("update_reservation");
+        m.put("reservation_id", id);
+        m.put("start_time", "");
+        m.put("end_time", hora(fim));
+        m.put("topic", "");
+        m.put("participants", "");
+        enviar(m, r -> {
+            if (sucesso(r)) recarregar.run();
+        });
+    }
+
+    private static String nulo(String s) {
+        return s == null ? "" : s;
+    }
+
+    /** Escolhe no combo a aula que comeca (ou termina) em "hh:mm". */
+    private static void selecionarHora(JComboBox<String> c, String hhmm) {
+        for (int i = 0; i < c.getItemCount(); i++) {
+            if (c.getItemAt(i).startsWith(hhmm)) {
+                c.setSelectedIndex(i);
+                return;
+            }
+        }
     }
 
     // =====================================================================
@@ -1238,7 +1452,7 @@ public final class ClienteGUI {
     /** read_room com date (regra 8.5): cada horario da sala nesse dia, livre ou indisponivel e quem reservou. */
     private void verAgendaDoDia(String id, String nome, String dataSugerida) {
         JTextField data = Visual.campo(12);
-        data.setText(dataSugerida.isEmpty() ? java.time.LocalDate.now().toString() : dataSugerida);
+        data.setText(dataSugerida.isEmpty() ? LocalDate.now().toString() : dataSugerida);
         JPanel p = Visual.formulario(new Object[][] {{"Data", data, "AAAA-MM-DD"}});
         if (!dialogo("Agenda da sala " + id, p, "Ver agenda")) return;
         String d = data.getText().trim();
@@ -1250,6 +1464,7 @@ public final class ClienteGUI {
             if (!sucesso(r)) return;
             DefaultTableModel modelo = modelo("Horario", "Inicio - Fim", "Situacao", "Quem reservou", "Reserva");
             for (Map<?, ?> a : itens(r, "agenda")) {
+                if (!ofertavel(d, a)) continue; // regra 9.15
                 modelo.addRow(new Object[] {a.get("slot"), a.get("start_time") + " - " + a.get("end_time"),
                     "livre".equals(a.get("slot_status")) ? "Livre" : "Indisponivel",
                     a.get("user") == null ? "" : a.get("user"), a.get("reservation_id") == null ? "" : a.get("reservation_id")});
@@ -1257,7 +1472,8 @@ public final class ClienteGUI {
             JPanel conteudo = new JPanel(new BorderLayout(0, 10));
             conteudo.add(Visual.subtitulo(nome + "  -  " + d + "  -  " + Aulas.resumo(lista(r.get("slots")))), BorderLayout.NORTH);
             if (modelo.getRowCount() == 0) {
-                conteudo.add(Visual.rotulo("A sala nao funciona nesse dia da semana."), BorderLayout.CENTER);
+                conteudo.add(Visual.rotulo(itens(r, "agenda").isEmpty() ? "A sala nao funciona nesse dia da semana."
+                        : "Nao ha mais horario livre hoje: as aulas livres ja comecaram."), BorderLayout.CENTER);
             } else {
                 JTable t = Visual.tabela(modelo);
                 larguras(t, 70, 120, 100, 140, 70);
@@ -1267,6 +1483,63 @@ public final class ClienteGUI {
             }
             JOptionPane.showMessageDialog(janela, conteudo, "Agenda da sala " + id + " em " + d, JOptionPane.PLAIN_MESSAGE);
         });
+    }
+
+    /**
+     * v2.11 (regra 9.16): read_room sem room_id traz todas as salas, cada uma com a agenda do dia quando vem date.
+     * E o dia inteiro de todas as salas numa requisicao so.
+     */
+    private void verAgendaDeTodas(String dataSugerida) {
+        JTextField data = Visual.campo(12);
+        data.setText(dataSugerida.isEmpty() ? LocalDate.now().toString() : dataSugerida);
+        JPanel p = Visual.formulario(new Object[][] {{"Data", data, "AAAA-MM-DD"}});
+        if (!dialogo("Agenda de todas as salas", p, "Ver agenda")) return;
+        String d = data.getText().trim();
+        conferir("date", d, Protocolo.DATA, false);
+        Map<String, Object> m = req("read_room");
+        m.put("date", d);
+        enviar(m, r -> {
+            if (!sucesso(r)) return;
+            DefaultTableModel modelo = modelo("Sala", "Horario", "Inicio - Fim", "Situacao", "Quem reservou");
+            for (Map<?, ?> sala : itens(r, "rooms")) {
+                String nome = sala.get("room_id") + " - " + sala.get("name");
+                for (Object o : lista(sala.get("agenda"))) {
+                    if (!(o instanceof Map)) continue;
+                    Map<?, ?> a = (Map<?, ?>) o;
+                    if (!ofertavel(d, a)) continue; // regra 9.15
+                    modelo.addRow(new Object[] {nome, a.get("slot"), a.get("start_time") + " - " + a.get("end_time"),
+                        "livre".equals(a.get("slot_status")) ? "Livre" : "Indisponivel",
+                        a.get("user") == null ? "" : a.get("user")});
+                }
+            }
+            JPanel conteudo = new JPanel(new BorderLayout(0, 10));
+            conteudo.add(Visual.subtitulo(d + "  -  " + Rede.texto(r, "count") + " sala(s)"), BorderLayout.NORTH);
+            if (modelo.getRowCount() == 0) {
+                conteudo.add(Visual.rotulo("Nenhuma sala tem horario nesse dia."), BorderLayout.CENTER);
+            } else {
+                JTable t = Visual.tabela(modelo);
+                larguras(t, 230, 70, 120, 100, 140);
+                JScrollPane rol = Visual.rolagem(t);
+                rol.setPreferredSize(new Dimension(720, Math.min(440, 36 + 29 * modelo.getRowCount())));
+                conteudo.add(rol, BorderLayout.CENTER);
+            }
+            JOptionPane.showMessageDialog(janela, conteudo, "Agenda de todas as salas em " + d, JOptionPane.PLAIN_MESSAGE);
+        });
+    }
+
+    /**
+     * Regra 9.15: a agenda nao olha a hora; quem mostra os horarios vagos de HOJE esconde as aulas que ja comecaram,
+     * senao oferece um horario que o create_reservation recusa com 400. Horario reservado continua aparecendo.
+     */
+    private static boolean ofertavel(String data, Map<?, ?> horario) {
+        if (!"livre".equals(horario.get("slot_status"))) return true;
+        ZoneId fuso = ZoneId.of("America/Sao_Paulo");
+        if (!LocalDate.now(fuso).toString().equals(data)) return true;
+        try {
+            return LocalTime.parse(String.valueOf(horario.get("start_time"))).isAfter(LocalTime.now(fuso));
+        } catch (RuntimeException e) {
+            return true;
+        }
     }
 
     // =====================================================================
@@ -1474,7 +1747,11 @@ public final class ClienteGUI {
     }
 
     private boolean confirmar(String texto) {
-        Object[] opcoes = {"Sim, remover", "Cancelar"};
+        return confirmar(texto, "Sim, remover", "Cancelar");
+    }
+
+    private boolean confirmar(String texto, String sim, String nao) {
+        Object[] opcoes = {sim, nao};
         int r = JOptionPane.showOptionDialog(janela, texto, "Confirmar", JOptionPane.YES_NO_OPTION,
                 JOptionPane.WARNING_MESSAGE, null, opcoes, opcoes[1]);
         return r == 0;

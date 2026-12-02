@@ -17,12 +17,12 @@ import java.util.regex.Pattern;
 
 /**
  * Recebe o texto de uma requisicao e devolve o objeto de resposta,
- * seguindo o protocolo v2.9.1 da turma.
+ * seguindo o protocolo v2.11.0 da turma.
  *
  * Ordem de validacao (obrigatoria desde a v2.9, secao 4 do contrato):
  *   tamanho/JSON/op (error) -> formato (400) -> nada para atualizar (400) -> token (401) -> perfil (403)
- *   -> nao existe (404) -> dono/senha/ultimo admin (403) -> reserva encerrada (409)
- *   -> participantes/horario resultante (400) -> conflitos (409) -> executa
+ *   -> nao existe (404; no update_reservation, a reserva e depois a sala de destino) -> dono/senha/ultimo admin (403)
+ *   -> reserva encerrada (409) -> participantes/horario resultante (400) -> conflitos (409) -> executa
  */
 public final class Operacoes {
 
@@ -61,35 +61,62 @@ public final class Operacoes {
         String op = (String) opObj;
 
         try {
-            switch (op) {
-                case "register":    return register(req);
-                case "login":       return login(req);
-                case "logout":      return logout(req);
-                case "read_user":   return readUser(req);
-                case "update_user": return updateUser(req);
-                case "delete_user": return deleteUser(req);
-                case "admin_list_users":  return adminListUsers(req);
-                case "admin_read_user":   return adminReadUser(req);
-                case "admin_update_user": return adminUpdateUser(req);
-                case "admin_delete_user": return adminDeleteUser(req);
-                case "create_room":        return createRoom(req);
-                case "list_rooms":         return listRooms(req);
-                case "read_room":          return readRoom(req);
-                case "update_room":        return updateRoom(req);
-                case "delete_room":        return deleteRoom(req);
-                case "check_availability": return checkAvailability(req);
-                case "create_reservation": return createReservation(req);
-                case "list_reservations":  return listReservations(req);
-                case "read_reservation":   return readReservation(req);
-                case "update_reservation": return updateReservation(req);
-                case "delete_reservation": return deleteReservation(req);
-                default:
-                    nota("RECUSADO: operacao desconhecida '" + op + "'");
-                    return erroProtocolo("Operacao desconhecida");
-            }
+            Map<String, Object> resposta = despachar(op, req);
+            registrarTokenDestaConexao(req, resposta);
+            return resposta;
         } catch (RuntimeException e) {
             nota("ERRO INTERNO ao processar '" + op + "': " + e);
             return resposta(op + "_response", "500", "Erro interno do servidor");
+        }
+    }
+
+    /** Tokens que ja foram usados com sucesso nesta conexao (para a coluna "Conexao" da janela do servidor). */
+    private final java.util.Set<String> tokensDestaConexao = new java.util.HashSet<>();
+
+    /**
+     * Anota o token da requisicao (ou o que o login acabou de devolver) como usado por este socket.
+     * So serve para a lista de usuarios logados; nao muda nenhuma resposta do protocolo.
+     */
+    private void registrarTokenDestaConexao(Map<String, Object> req, Map<String, Object> resposta) {
+        Object t = "login".equals(req.get("op")) ? resposta.get("token") : req.get("token");
+        if (!(t instanceof String) || !Protocolo.TOKEN.matcher((String) t).matches()) return;
+        String status = String.valueOf(resposta.get("status"));
+        if ("400".equals(status) || "401".equals(status)) return; // token que o servidor nao reconheceu
+        if (tokensDestaConexao.add((String) t)) banco.conexaoAbriu((String) t);
+    }
+
+    /** Chamado pela ConexaoCliente quando o socket fecha: os tokens usados aqui ficam sem conexao. */
+    public void fecharConexao() {
+        for (String t : tokensDestaConexao) banco.conexaoFechou(t);
+        tokensDestaConexao.clear();
+    }
+
+    private Map<String, Object> despachar(String op, Map<String, Object> req) {
+        switch (op) {
+            case "register":    return register(req);
+            case "login":       return login(req);
+            case "logout":      return logout(req);
+            case "read_user":   return readUser(req);
+            case "update_user": return updateUser(req);
+            case "delete_user": return deleteUser(req);
+            case "admin_list_users":  return adminListUsers(req);
+            case "admin_read_user":   return adminReadUser(req);
+            case "admin_update_user": return adminUpdateUser(req);
+            case "admin_delete_user": return adminDeleteUser(req);
+            case "create_room":        return createRoom(req);
+            case "list_rooms":         return listRooms(req);
+            case "read_room":          return readRoom(req);
+            case "update_room":        return updateRoom(req);
+            case "delete_room":        return deleteRoom(req);
+            case "check_availability": return checkAvailability(req);
+            case "create_reservation": return createReservation(req);
+            case "list_reservations":  return listReservations(req);
+            case "read_reservation":   return readReservation(req);
+            case "update_reservation": return updateReservation(req);
+            case "delete_reservation": return deleteReservation(req);
+            default:
+                nota("RECUSADO: operacao desconhecida '" + op + "'");
+                return erroProtocolo("Operacao desconhecida");
         }
     }
 
@@ -562,12 +589,16 @@ public final class Operacoes {
         }
     }
 
-    /** Com 'date' (opcional), devolve tambem a agenda da sala nesse dia (regra 8.5). */
+    /**
+     * Com 'date' (opcional), devolve tambem a agenda da sala nesse dia (regra 8.5).
+     * v2.11 (regra 9.16): 'room_id' e opcional. Sem a chave, devolve todas as salas em count + rooms, na ordem do
+     * list_rooms, e nunca 404; com 'date', cada sala traz a sua agenda do dia.
+     */
     private Map<String, Object> readRoom(Map<String, Object> req) {
         final String OP = "read_room_response";
         List<String> problemas = new ArrayList<>();
         checar(req, "token", Protocolo.TOKEN, false, problemas);
-        checar(req, "room_id", Protocolo.ID, false, problemas);
+        checarOpcional(req, "room_id", Protocolo.ID, problemas);   // enviado fora do formato continua 400
         checarOpcional(req, "date", Protocolo.DATA, problemas);
         LocalDate data = null;
         if (problemas.isEmpty() && req.containsKey("date")) {
@@ -581,6 +612,25 @@ public final class Operacoes {
             String token = (String) req.get("token");
             BancoDados.Usuario autor = banco.autenticar(token);
             if (autor == null) return nao401(OP, "read_room");
+            boolean admin = banco.tokenEhAdmin(token);
+
+            if (!req.containsKey("room_id")) {
+                // regra 9.16: sem room_id le todas as salas (nunca 404)
+                List<Object> salas = new ArrayList<>();
+                for (BancoDados.Sala s : banco.listarSalas()) {
+                    Map<String, Object> item = dadosSala(s);
+                    if (data != null) item.put("agenda", montarAgenda(s, data, autor, admin));
+                    salas.add(item);
+                }
+                Map<String, Object> r = resposta(OP, "200", "Consulta realizada com sucesso");
+                if (data != null) r.put("date", data.toString());
+                r.put("count", String.valueOf(salas.size()));
+                r.put("rooms", salas);
+                nota("read_room OK (200): sem room_id, " + salas.size() + " sala(s) enviada(s)"
+                        + (data != null ? ", cada uma com a agenda de " + data : ""));
+                return r;
+            }
+
             BancoDados.Sala s = banco.buscarSala(Long.parseLong((String) req.get("room_id")));
             if (s == null) {
                 nota("read_room RECUSADO (404): sala " + req.get("room_id") + " nao existe");
@@ -589,7 +639,7 @@ public final class Operacoes {
             Map<String, Object> r = resposta(OP, "200", "Consulta realizada com sucesso");
             r.putAll(dadosSala(s));
             if (data != null) {
-                List<Object> agenda = montarAgenda(s, data, autor, banco.tokenEhAdmin(token));
+                List<Object> agenda = montarAgenda(s, data, autor, admin);
                 r.put("date", data.toString());
                 r.put("agenda", agenda);
                 nota("read_room OK (200): sala " + s.id + " '" + s.name + "' com a agenda de " + data + " ("
@@ -888,25 +938,32 @@ public final class Operacoes {
     }
 
     /**
-     * So o dono altera, inclusive para o admin (regra 9.9). room_id e date nao mudam (regra 9.10).
-     * "" = nao alterar; tudo vazio -> "Nenhum dado para atualizar" (regra 2.13).
+     * So o dono altera, inclusive para o admin (regra 9.9). "" = nao alterar; tudo vazio -> "Nenhum dado para
+     * atualizar" (regra 2.13).
+     * v2.10 (regra 9.10): 'room_id' e 'date' sao aceitos, opcionais (ausentes ou "" = nao alterar). A sala de destino
+     * e validada como numa criacao, na ordem da secao 4; a troca de sala ou de dia acontece na mesma secao critica
+     * (regra 5.6) e o horario antigo e liberado nela, e a propria reserva fica fora da checagem de conflito (9.13).
      */
     private Map<String, Object> updateReservation(Map<String, Object> req) {
         final String OP = "update_reservation_response";
         List<String> problemas = new ArrayList<>();
-        if (req.containsKey("room_id")) problemas.add("a chave 'room_id' nao pode ser enviada (regra 9.10)");
-        if (req.containsKey("date")) problemas.add("a chave 'date' nao pode ser enviada (regra 9.10)");
         checar(req, "token", Protocolo.TOKEN, false, problemas);
         checar(req, "reservation_id", Protocolo.ID, false, problemas);
         checar(req, "start_time", Protocolo.HORA, true, problemas);
         checar(req, "end_time", Protocolo.HORA, true, problemas);
         checar(req, "topic", Protocolo.ASSUNTO, true, problemas);
         checar(req, "participants", Protocolo.CAPACIDADE, true, problemas);
+        // v2.10: opcionais, e "" tambem vale como "nao alterar"
+        if (req.containsKey("room_id")) checar(req, "room_id", Protocolo.ID, true, problemas);
+        if (req.containsKey("date")) checar(req, "date", Protocolo.DATA, true, problemas);
+        LocalDate novaData = null;
         if (problemas.isEmpty()) {
             String i = (String) req.get("start_time");
             String f = (String) req.get("end_time");
             if (!i.isEmpty() && !Aulas.ehInicio(i)) problemas.add("start_time " + i + " nao e inicio de aula (regra 8.3)");
             if (!f.isEmpty() && !Aulas.ehFim(f)) problemas.add("end_time " + f + " nao e fim de aula (regra 8.3)");
+            String d = req.containsKey("date") ? (String) req.get("date") : "";
+            if (!d.isEmpty()) novaData = lerData(d, problemas); // data inexistente no calendario -> 400 (regra 9.2)
         }
         if (!problemas.isEmpty()) {
             nota("update_reservation RECUSADO (400): " + problemas);
@@ -916,12 +973,14 @@ public final class Operacoes {
         String fim = (String) req.get("end_time");
         String topic = (String) req.get("topic");
         String part = (String) req.get("participants");
-        if (ini.isEmpty() && fim.isEmpty() && topic.isEmpty() && part.isEmpty()) {
+        String salaTxt = req.containsKey("room_id") ? (String) req.get("room_id") : "";
+        if (ini.isEmpty() && fim.isEmpty() && topic.isEmpty() && part.isEmpty() && salaTxt.isEmpty() && novaData == null) {
             nota("update_reservation RECUSADO (400): todos os campos vazios, nada para atualizar");
             return resposta(OP, "400", "Nenhum dado para atualizar");
         }
 
-        // Regra 5.1: mudar o horario passa pela mesma secao critica do create_reservation
+        // Regra 5.1 e 5.6: o 409 e a gravacao ficam na mesma secao critica. O synchronized (banco) e um lock unico,
+        // que cobre as duas salas de uma troca de uma vez so (nao ha ordem de locks para errar, nem deadlock).
         synchronized (banco) {
             BancoDados.Usuario autor = banco.autenticar((String) req.get("token"));
             if (autor == null) return nao401(OP, "update_reservation");
@@ -929,6 +988,17 @@ public final class Operacoes {
             if (r == null) {
                 nota("update_reservation RECUSADO (404): reserva " + req.get("reservation_id") + " nao existe");
                 return resposta(OP, "404", "Reserva nao encontrada");
+            }
+            // 404: primeiro a reserva, depois a sala de destino (secao 4, passo 5)
+            BancoDados.Sala s;
+            if (salaTxt.isEmpty()) {
+                s = banco.buscarSala(r.roomId);
+            } else {
+                s = banco.buscarSala(Long.parseLong(salaTxt));
+                if (s == null) {
+                    nota("update_reservation RECUSADO (404): a sala de destino " + salaTxt + " nao existe");
+                    return resposta(OP, "404", "Sala nao encontrada");
+                }
             }
             if (!r.ownerEmail.equals(autor.email)) {
                 nota("update_reservation RECUSADO (403): a reserva " + r.id + " e de '" + banco.nomeDoDono(r)
@@ -940,38 +1010,57 @@ public final class Operacoes {
                 nota("update_reservation RECUSADO (409): a reserva " + r.id + " ja terminou");
                 return resposta(OP, "409", "Reserva ja encerrada");
             }
+            LocalDate dia = novaData == null ? r.date : novaData;
             LocalTime novoIni = ini.isEmpty() ? r.start : LocalTime.parse(ini);
             LocalTime novoFim = fim.isEmpty() ? r.end : LocalTime.parse(fim);
             int novosPart = part.isEmpty() ? r.participants : Integer.parseInt(part);
-            BancoDados.Sala s = banco.buscarSala(r.roomId);
-            // 400 que depende do registro (secao 4, passo 8)
+            boolean mudaSala = s != null && s.id != r.roomId;
+            boolean mudaDia = !dia.equals(r.date);
+            boolean mudaHorario = !ini.isEmpty() || !fim.isEmpty();
+
+            // 400 que depende do registro (secao 4, passo 8): a capacidade e a da sala de DESTINO
             if (!novoFim.isAfter(novoIni)) {
                 nota("update_reservation RECUSADO (400): fim " + novoFim + " nao e depois do inicio " + novoIni);
                 return resposta(OP, "400", "Dados da reserva em formato invalido");
             }
-            if (!ini.isEmpty() && LocalDateTime.of(r.date, novoIni).isBefore(agora)) {
-                nota("update_reservation RECUSADO (400): novo inicio " + r.date + " " + novoIni + " no passado (regra 9.3)");
+            // Regra 9.3: passado e a combinacao resultante. Um inicio que ja passou so reprova se foi o proprio
+            // inicio ou o dia que mudaram; assim encurtar uma reserva em andamento continua valendo.
+            if ((novoIni.compareTo(r.start) != 0 || mudaDia) && LocalDateTime.of(dia, novoIni).isBefore(agora)) {
+                nota("update_reservation RECUSADO (400): novo inicio " + dia + " " + novoIni + " no passado (regra 9.3)");
+                return resposta(OP, "400", "Dados da reserva em formato invalido");
+            }
+            if ((novoFim.compareTo(r.end) != 0 || mudaDia) && LocalDateTime.of(dia, novoFim).isBefore(agora)) {
+                nota("update_reservation RECUSADO (400): novo fim " + dia + " " + novoFim
+                        + " no passado: alterar nao encerra reserva (regra 9.3)");
                 return resposta(OP, "400", "Dados da reserva em formato invalido");
             }
             if (s != null && novosPart > s.capacity) {
-                nota("update_reservation RECUSADO (400): " + novosPart + " participantes, a sala tem " + s.capacity + " lugares");
+                nota("update_reservation RECUSADO (400): " + novosPart + " participantes, a sala " + s.id
+                        + " tem " + s.capacity + " lugares");
                 return resposta(OP, "400", "Dados da reserva em formato invalido");
             }
-            boolean mudaHorario = !ini.isEmpty() || !fim.isEmpty();
-            if (mudaHorario && s != null) {
-                Periodo novo = new Periodo(r.date, novoIni, novoFim);
+            // 409, nesta ordem: inactive -> fora do funcionamento -> ocupado, sempre na sala de destino e no dia
+            // resultante, sem contar a propria reserva (regras 9.10 e 9.13). Mudar so assunto ou participantes
+            // nao olha nada disso (regra 9.5).
+            if ((mudaHorario || mudaSala || mudaDia) && s != null) {
+                Periodo novo = new Periodo(dia, novoIni, novoFim);
                 Map<String, Object> conflito = conflitoDeReserva(OP, "update_reservation", s, novo, r.id, true);
                 if (conflito != null) return conflito;
             }
             List<String> mudancas = new ArrayList<>();
+            if (mudaSala) mudancas.add("sala " + r.roomId + " -> " + s.id + " (horario antigo liberado na sala " + r.roomId + ")");
+            if (mudaDia) mudancas.add("dia " + r.date + " -> " + dia);
             if (mudaHorario) mudancas.add("horario " + r.start + "-" + r.end + " -> " + novoIni + "-" + novoFim);
             if (!topic.isEmpty()) mudancas.add("assunto '" + r.topic + "' -> '" + topic + "'");
             if (!part.isEmpty()) mudancas.add("participantes " + r.participants + " -> " + novosPart);
+            if (mudaSala) r.roomId = s.id;
+            r.date = dia;
             r.start = novoIni;
             r.end = novoFim;
             if (!topic.isEmpty()) r.topic = topic;
             r.participants = novosPart;
-            nota("update_reservation OK (200) na reserva " + r.id + ": " + String.join(", ", mudancas));
+            nota("update_reservation OK (200) na reserva " + r.id + ": "
+                    + (mudancas.isEmpty() ? "mesmos valores de antes" : String.join(", ", mudancas)));
         }
         return resposta(OP, "200", "Reserva atualizada com sucesso");
     }

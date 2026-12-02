@@ -66,6 +66,8 @@ public final class ConexaoCliente implements Runnable {
             Log.print(id, "DESCONECTADO por inatividade (300 s). O token do usuario continua valido.");
         } catch (IOException e) {
             Log.print(id, "DESCONECTADO (erro de comunicacao: " + e.getMessage() + ")");
+        } finally {
+            operacoes.fecharConexao(); // a lista de logados mostra a conexao como fechada
         }
     }
 }

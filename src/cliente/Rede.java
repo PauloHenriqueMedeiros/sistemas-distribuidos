@@ -252,6 +252,18 @@ public final class Rede {
                     "start_time", "end_time", "topic", "participants"}, avisos);
                 break;
             case "read_room":
+                if (r.containsKey("rooms")) { // v2.11 (regra 9.16): sem room_id, a resposta traz count + rooms
+                    conferirLista(r, "rooms", new String[] {"room_id", "name", "capacity", "location", "room_status"}, avisos);
+                    if (r.get("rooms") instanceof List) {
+                        for (Object item : (List<?>) r.get("rooms")) {
+                            if (item instanceof Map && !(((Map<?, ?>) item).get("slots") instanceof List)) {
+                                avisos.add("item de 'rooms' sem o array 'slots' (v2.8)");
+                                break;
+                            }
+                        }
+                    }
+                    break;
+                }
                 for (String campo : new String[] {"room_id", "name", "capacity", "location", "room_status"}) {
                     if (texto(r, campo) == null) avisos.add("falta '" + campo + "'");
                 }

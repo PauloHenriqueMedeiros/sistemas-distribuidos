@@ -12,6 +12,7 @@ import java.awt.event.WindowEvent;
 import java.io.IOException;
 import java.net.ServerSocket;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.swing.BorderFactory;
 import javax.swing.Box;
 import javax.swing.BoxLayout;
@@ -20,7 +21,10 @@ import javax.swing.JFrame;
 import javax.swing.JLabel;
 import javax.swing.JOptionPane;
 import javax.swing.JPanel;
+import javax.swing.JSplitPane;
+import javax.swing.JTable;
 import javax.swing.JTextField;
+import javax.swing.table.DefaultTableModel;
 import javax.swing.SwingUtilities;
 import javax.swing.WindowConstants;
 
@@ -29,6 +33,7 @@ import javax.swing.WindowConstants;
  *
  * O servidor e so intermediario: a unica interacao e digitar a porta, iniciar e encerrar.
  * Tudo o que ele recebe, responde e decide aparece no log da janela (e tambem no terminal).
+ * A janela mostra tambem a lista de usuarios logados, sempre atualizada (EP-3, item h).
  */
 public final class ServidorGUI {
 
@@ -40,6 +45,17 @@ public final class ServidorGUI {
     private final JLabel ips = Visual.subtitulo(" ");
     private final Visual.PainelLog log = new Visual.PainelLog();
     private ServerSocket servidor;
+    private BancoDados banco;
+
+    // lista de usuarios logados (EP-3, item h)
+    private final DefaultTableModel modeloLogados = new DefaultTableModel(
+            new String[] {"Usuario", "Email", "Perfil", "Login as", "Ultimo uso", "Expira em", "Conexao"}, 0) {
+        private static final long serialVersionUID = 1L;
+
+        @Override public boolean isCellEditable(int l, int c) { return false; }
+    };
+    private final JLabel rotuloLogados = Visual.rotulo("Usuarios logados (0)");
+    private final AtomicBoolean atualizacaoPendente = new AtomicBoolean(false);
 
     public static void main(String[] args) {
         SwingUtilities.invokeLater(() -> {
@@ -55,18 +71,62 @@ public final class ServidorGUI {
         raiz.setBackground(Visual.FUNDO);
         raiz.setBorder(Visual.margem(18, 22));
         raiz.add(montarTopo(), BorderLayout.NORTH);
-        raiz.add(montarLog(), BorderLayout.CENTER);
+        JSplitPane divisor = new JSplitPane(JSplitPane.VERTICAL_SPLIT, montarLogados(), montarLog());
+        divisor.setBorder(null);
+        divisor.setOpaque(false);
+        divisor.setResizeWeight(0.3);
+        divisor.setDividerSize(8);
+        raiz.add(divisor, BorderLayout.CENTER);
 
         janela.setContentPane(raiz);
         janela.setDefaultCloseOperation(WindowConstants.DO_NOTHING_ON_CLOSE);
         janela.addWindowListener(new WindowAdapter() {
             @Override public void windowClosing(WindowEvent e) { encerrar(); }
         });
-        janela.setMinimumSize(new Dimension(760, 520));
-        janela.setSize(1040, 700);
+        janela.setMinimumSize(new Dimension(760, 560));
+        janela.setSize(1040, 760);
         janela.setLocationRelativeTo(null);
         janela.setVisible(true);
         campoPorta.requestFocusInWindow();
+
+        // os vencimentos (30 min sem uso) e o tempo restante mudam sozinhos: redesenha a lista a cada segundo
+        new javax.swing.Timer(1000, e -> atualizarLogados()).start();
+    }
+
+    private JPanel montarLogados() {
+        JPanel painel = new JPanel(new BorderLayout(0, 8));
+        painel.setOpaque(false);
+        painel.add(rotuloLogados, BorderLayout.NORTH);
+        JTable tabela = Visual.tabela(modeloLogados);
+        tabela.setRowSelectionAllowed(false);
+        tabela.setRowHeight(24);
+        int[] larguras = {110, 190, 70, 80, 90, 80, 90};
+        for (int i = 0; i < larguras.length; i++) {
+            tabela.getColumnModel().getColumn(i).setPreferredWidth(larguras[i]);
+        }
+        painel.add(Visual.rolagem(tabela), BorderLayout.CENTER);
+        painel.setMinimumSize(new Dimension(100, 90));
+        return painel;
+    }
+
+    /** Pede o redesenho da lista; varios avisos seguidos viram um so. Pode ser chamado de qualquer thread. */
+    private void agendarAtualizacaoLogados() {
+        if (atualizacaoPendente.compareAndSet(false, true)) {
+            SwingUtilities.invokeLater(this::atualizarLogados);
+        }
+    }
+
+    private void atualizarLogados() {
+        atualizacaoPendente.set(false);
+        List<BancoDados.InfoSessao> lista = banco == null ? java.util.Collections.<BancoDados.InfoSessao>emptyList()
+                : banco.listarSessoes();
+        modeloLogados.setRowCount(0);
+        for (BancoDados.InfoSessao x : lista) {
+            modeloLogados.addRow(new Object[] {x.user, x.email, "admin".equals(x.role) ? "Admin" : "Comum",
+                x.loginEm, x.ultimoUso, String.format("%02d:%02d", x.expiraEmSegundos / 60, x.expiraEmSegundos % 60),
+                x.conexaoAberta ? "aberta" : "fechada"});
+        }
+        rotuloLogados.setText("Usuarios logados (" + lista.size() + ")");
     }
 
     private JPanel montarTopo() {
@@ -163,7 +223,9 @@ public final class ServidorGUI {
             Log.print("[SERVIDOR]", "ERRO: nao foi possivel abrir a porta " + porta + " (" + e.getMessage() + ")");
             return;
         }
-        BancoDados banco = Servidor.criarBanco();
+        banco = Servidor.criarBanco();
+        banco.definirOuvinteSessoes(this::agendarAtualizacaoLogados);
+        atualizarLogados();
         campoPorta.setEnabled(false);
         botaoIniciar.setEnabled(false);
         definirStatus("\u25CF  Escutando na porta " + porta, Visual.SUCESSO);
@@ -186,7 +248,8 @@ public final class ServidorGUI {
         Log.print("[SERVIDOR]", "Admin inicial (regra 3.15): email admin@admin.com / senha admin");
 
         ServerSocket s = servidor;
-        Thread aceitar = new Thread(() -> Servidor.atender(s, banco), "aceitar-conexoes");
+        BancoDados dados = banco;
+        Thread aceitar = new Thread(() -> Servidor.atender(s, dados), "aceitar-conexoes");
         aceitar.setDaemon(true);
         aceitar.start();
     }

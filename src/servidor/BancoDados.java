@@ -65,12 +65,15 @@ public final class BancoDados {
     private static final class Sessao {
         final String token;
         final String email;
+        final long criadaEm;
         long ultimoUso;
+        int conexoes; // quantas conexoes TCP abertas usam este token (so para a lista da janela do servidor)
 
         Sessao(String token, String email) {
             this.token = token;
             this.email = email;
-            this.ultimoUso = System.currentTimeMillis();
+            this.criadaEm = System.currentTimeMillis();
+            this.ultimoUso = this.criadaEm;
         }
 
         boolean expirada(long agora) {
@@ -100,9 +103,9 @@ public final class BancoDados {
 
     public static final class Reserva {
         public final long id;
-        public final long roomId;
+        public long roomId;             // v2.10: o update_reservation pode trocar de sala (regra 9.10)
         public final String ownerEmail; // dono pelo email (imutavel); o nome atual vem do cadastro
-        public final LocalDate date;
+        public LocalDate date;          // v2.10: o update_reservation pode trocar de dia (regra 9.10)
         public LocalTime start;
         public LocalTime end;
         public String topic;
@@ -192,6 +195,7 @@ public final class BancoDados {
                 tokensAdmin.remove(s.token);
             }
         }
+        sessoesMudaram();
     }
 
     /**
@@ -210,6 +214,7 @@ public final class BancoDados {
         }
         int antes = reservasPorId.size();
         reservasPorId.values().removeIf(r -> r.ownerEmail.equals(email));
+        sessoesMudaram();
         return antes - reservasPorId.size();
     }
 
@@ -240,6 +245,7 @@ public final class BancoDados {
         if (u != null && "admin".equals(u.role)) {
             tokensAdmin.add(token);
         }
+        sessoesMudaram();
         return token;
     }
 
@@ -255,6 +261,7 @@ public final class BancoDados {
         if (s.expirada(agora) || u == null) {
             sessoesPorToken.remove(token);
             tokensAdmin.remove(token);
+            sessoesMudaram();
             return null;
         }
         s.ultimoUso = agora;
@@ -269,18 +276,102 @@ public final class BancoDados {
     public synchronized void encerrarSessao(String token) {
         sessoesPorToken.remove(token);
         tokensAdmin.remove(token);
+        sessoesMudaram();
     }
 
     private void limparSessoesVencidas() {
         long agora = System.currentTimeMillis();
+        boolean mudou = false;
         Iterator<Sessao> it = sessoesPorToken.values().iterator();
         while (it.hasNext()) {
             Sessao s = it.next();
             if (s.expirada(agora)) {
                 tokensAdmin.remove(s.token);
                 it.remove();
+                mudou = true;
             }
         }
+        if (mudou) sessoesMudaram();
+    }
+
+    // ================================================================== lista de logados (janela do servidor)
+
+    /** Uma linha da tabela "Usuarios logados" da janela do servidor. */
+    public static final class InfoSessao {
+        public final String user;
+        public final String email;
+        public final String role;
+        public final String loginEm;
+        public final String ultimoUso;
+        public final long expiraEmSegundos;
+        public final boolean conexaoAberta;
+
+        InfoSessao(String user, String email, String role, String loginEm, String ultimoUso,
+                   long expiraEmSegundos, boolean conexaoAberta) {
+            this.user = user;
+            this.email = email;
+            this.role = role;
+            this.loginEm = loginEm;
+            this.ultimoUso = ultimoUso;
+            this.expiraEmSegundos = expiraEmSegundos;
+            this.conexaoAberta = conexaoAberta;
+        }
+    }
+
+    private static final DateTimeFormatter FORMATO_HORA = DateTimeFormatter.ofPattern("HH:mm:ss");
+
+    private static String horaTexto(long milis) {
+        return LocalDateTime.ofInstant(java.time.Instant.ofEpochMilli(milis), FUSO).format(FORMATO_HORA);
+    }
+
+    /**
+     * Sessoes ativas agora (regra 3.5: no maximo uma por usuario), da mais antiga para a mais nova.
+     * Sessao vencida (30 min sem uso) sai da lista na hora. 'conexaoAberta' diz se ainda ha um
+     * socket aberto usando o token: o cliente que fechou sem logout continua logado pelo protocolo
+     * (a regra 1.9 nao invalida o token), mas aparece com a conexao fechada.
+     */
+    public synchronized List<InfoSessao> listarSessoes() {
+        limparSessoesVencidas();
+        long agora = System.currentTimeMillis();
+        List<Sessao> ordem = new ArrayList<>(sessoesPorToken.values());
+        ordem.sort(Comparator.comparingLong((Sessao x) -> x.criadaEm));
+        List<InfoSessao> lista = new ArrayList<>();
+        for (Sessao x : ordem) {
+            Usuario u = usuariosPorEmail.get(x.email);
+            if (u == null) continue;
+            long restante = Math.max(0, (VALIDADE_TOKEN_MS - (agora - x.ultimoUso)) / 1000);
+            lista.add(new InfoSessao(u.user, u.email, u.role, horaTexto(x.criadaEm), horaTexto(x.ultimoUso),
+                    restante, x.conexoes > 0));
+        }
+        return lista;
+    }
+
+    /** Um socket passou a usar o token (login ou reconexao com o mesmo token). */
+    public synchronized void conexaoAbriu(String token) {
+        Sessao s = sessoesPorToken.get(token);
+        if (s == null) return;
+        s.conexoes++;
+        sessoesMudaram();
+    }
+
+    /** O socket que usava o token fechou. */
+    public synchronized void conexaoFechou(String token) {
+        Sessao s = sessoesPorToken.get(token);
+        if (s == null) return;
+        if (s.conexoes > 0) s.conexoes--;
+        sessoesMudaram();
+    }
+
+    private volatile Runnable ouvinteSessoes;
+
+    /** A janela registra aqui o que fazer quando a lista de sessoes muda (so deve agendar o redesenho). */
+    public void definirOuvinteSessoes(Runnable ouvinte) {
+        this.ouvinteSessoes = ouvinte;
+    }
+
+    private void sessoesMudaram() {
+        Runnable o = ouvinteSessoes;
+        if (o != null) o.run();
     }
 
     // ================================================================== salas
